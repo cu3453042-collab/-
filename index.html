@@ -1,0 +1,743 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>AI 跨平台多模型口譯機（低延遲雙軌版）</title>
+<style>
+:root { --bg: #0f172a; --card: #1e293b; --text: #f8fafc; --sub: #94a3b8; --accent: #38bdf8; --gemini: #a855f7; --danger: #ef4444;}
+* { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;}
+body { margin: 0; background: var(--bg); color: var(--text); display: flex; flex-direction: column; height: 100dvh;}
+header { padding: 10px 12px; background: var(--card); display: flex; flex-wrap: wrap; gap: 6px; align-items: center; border-bottom: 1px solid #334155;}
+input, select { background: var(--bg); color: var(--text); border: 1px solid #475569; padding: 7px 9px; border-radius: 8px; font-size: 13px;}
+.key-row { display: flex; gap: 6px; width: 100%;}
+.key-row input { flex: 1; min-width: 0;}
+select { flex: 1;}
+#status { padding: 6px 14px; font-size: 12px; color: var(--accent); background: #020617; display: flex; justify-content: space-between; gap: 12px;}
+#log { flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 12px;}
+.msg { background: var(--card); padding: 12px 14px; border-radius: 12px; border-left: 4px solid var(--gemini); transition: all 0.2s ease;}
+.msg.draft { border-left-color: #64748b; background: #162032;}
+.orig { font-size: 13px; color: var(--sub); margin-bottom: 5px; line-height: 1.4; word-break: break-word;}
+.trans { font-size: 18px; font-weight: 600; line-height: 1.5; color: #fff; min-height: 27px; word-break: break-word;}
+.msg.draft.trans { color: #cbd5e1; font-weight: 500;}
+.badge { display: inline-block; font-size: 10px; padding: 1px 6px; border-radius: 4px; background: #334155; color: #94a3b8; margin-left: 6px; vertical-align: middle;}
+.msg:not(.draft).badge { display: none;}
+footer { padding: 12px 16px; background: var(--card); border-top: 1px solid #334155; display: flex; gap: 10px;}
+button { flex: 1; padding: 13px; border: none; border-radius: 12px; font-size: 16px; font-weight: bold; cursor: pointer;}
+#toggleBtn { background: linear-gradient(135deg, #38bdf8, #a855f7); color: #fff;}
+#toggleBtn.recording { background: var(--danger); color: #fff;}
+#clearBtn { flex: 0 0 auto; background: #334155; color: var(--text); padding: 13px 16px;}
+</style>
+</head>
+<body>
+
+<header>
+<div class="key-row">
+<input type="password" id="groqKey" placeholder="Groq Key (可逗號填多把 gsk_...)" autocomplete="off">
+<input type="password" id="geminiKey" placeholder="Gemini Key (可逗號填多把 AIza...)" autocomplete="off">
+</div>
+<select id="srcLang">
+<option value="ko">韓文 → 繁中</option>
+<option value="">自動偵測語言</option>
+<option value="en">英文 → 繁中</option>
+<option value="ja">日文 → 繁中</option>
+</select>
+<select id="noiseGate">
+<option value="16">人聲靈敏度：高（防漏句）</option>
+<option value="22">人聲靈敏度：中（一般室內）</option>
+<option value="30">人聲靈敏度：低（現場吵雜）</option>
+</select>
+</header>
+
+<div id="status">
+<span id="statusText">待機中（低延遲雙軌版：快軌草稿＋精準定稿）</span>
+<span id="volMeter">人聲能量: 0</span>
+</div>
+
+<div id="log"></div>
+
+<footer>
+<button id="toggleBtn">開始同步翻譯</button>
+<button id="clearBtn">清空</button>
+</footer>
+
+<script>
+const groqKeyInput = document.getElementById('groqKey');
+const geminiKeyInput = document.getElementById('geminiKey');
+const srcLangSelect = document.getElementById('srcLang');
+const noiseGateSelect = document.getElementById('noiseGate');
+const toggleBtn = document.getElementById('toggleBtn');
+const clearBtn = document.getElementById('clearBtn');
+const statusText = document.getElementById('statusText');
+const volMeter = document.getElementById('volMeter');
+const logDiv = document.getElementById('log');
+
+groqKeyInput.value = localStorage.getItem('groq_api_key') || '';
+geminiKeyInput.value = localStorage.getItem('gemini_api_key') || '';
+groqKeyInput.addEventListener('change', () => {
+localStorage.setItem('groq_api_key', groqKeyInput.value.trim());
+cachedGroqChatModels = null;
+modelCooldowns.clear();
+});
+geminiKeyInput.addEventListener('change', () => {
+localStorage.setItem('gemini_api_key', geminiKeyInput.value.trim());
+cachedGeminiModels = null;
+modelCooldowns.clear();
+});
+
+// 支援逗號分隔多把金鑰自動輪詢
+let groqKeyIdx = 0;
+let geminiKeyIdx = 0;
+function getGroqKeys() {
+return groqKeyInput.value.split(',').map(k => k.trim()).filter(Boolean);
+}
+function getGeminiKeys() {
+return geminiKeyInput.value.split(',').map(k => k.trim()).filter(Boolean);
+}
+
+let isRunning = false;
+let audioCtx, analyser, mediaStream, mediaRecorder;
+let mimeType = 'audio/webm';
+let headerChunk = null;
+let preRollBuffer = [];
+let activeSpeechChunks = [];
+let isSpeaking = false;
+let silenceStart = 0;
+let speechStart = 0;
+let lastDraftTime = 0;
+let isDraftBusy = false;
+let currentCard = null;
+let sentenceSeq = 0;
+let wakeLock = null;
+let historyPairs = []; // {seq, orig, trans}，定稿只取目前句之前最近 2 句
+let cachedGeminiModels = null;
+let cachedGroqChatModels = null;
+
+// 低延遲雙軌參數
+const SLICE_MS = 200;
+const PAUSE_END_MS = 400; // 停頓約 400ms 判定句尾
+const DRAFT_INTERVAL = 1000; // 快軌約每 1 秒更新草稿
+const DRAFT_MIN_SPEECH_MS = 900;
+const MAX_SENTENCE_MS = 7000; // 最長句段約 7 秒，強制切段避免累積延遲
+const MAX_FINAL_PARALLEL = 3; // 定稿翻譯最多平行 3 句
+const DRAFT_MAX_OUTPUT_TOKENS = 160;
+const FINAL_MAX_OUTPUT_TOKENS = 256;
+
+// 模型 / Key 冷卻：429 或失敗後暫時跳過，避免每句逐一重撞
+const modelCooldowns = new Map();
+function cooldownId(provider, keyIndex, model) {
+return `${provider}:${keyIndex}:${model}`;
+}
+function isCooledDown(id) {
+const until = modelCooldowns.get(id) || 0;
+if (until <= Date.now()) {
+modelCooldowns.delete(id);
+return false;
+}
+return true;
+}
+function markCooldown(id, status) {
+const ms = status === 429? 45000: 12000;
+modelCooldowns.set(id, Date.now() + ms);
+}
+
+// 定稿平行 semaphore：最多同時 3 個精準軌翻譯，卡片 DOM 順序不變
+let finalActive = 0;
+const finalWaiters = [];
+function acquireFinalSlot() {
+if (finalActive < MAX_FINAL_PARALLEL) {
+finalActive++;
+return Promise.resolve();
+}
+return new Promise(resolve => finalWaiters.push(resolve));
+}
+function releaseFinalSlot() {
+const next = finalWaiters.shift();
+if (next) next();
+else finalActive = Math.max(0, finalActive - 1);
+}
+
+clearBtn.onclick = () => {
+logDiv.innerHTML = '';
+historyPairs = [];
+currentCard = null;
+};
+
+toggleBtn.onclick = async () => {
+if (!getGroqKeys().length ||!getGeminiKeys().length) {
+return alert('請先在上方貼上 Groq Key (gsk_...) 與 Gemini Key (AIza...)！');
+}
+if (isRunning) stopRecording();
+else await startRecording();
+};
+
+async function getAllGeminiModels(key) {
+if (cachedGeminiModels && cachedGeminiModels.length) return cachedGeminiModels;
+const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(key)}`);
+const data = await res.json();
+if (!res.ok) throw new Error(data.error?.message || 'Gemini Key 無效');
+
+const models = (data.models || [])
+.filter(m => (m.supportedGenerationMethods || []).includes('generateContent'))
+.map(m => m.name.replace('models/', ''))
+.filter(id => /gemini/i.test(id) &&!/image|audio|tts|thinking|embedding|aqa|pro-vision/i.test(id));
+
+cachedGeminiModels = models;
+return cachedGeminiModels;
+}
+
+async function getAllGroqChatModels(key) {
+if (cachedGroqChatModels && cachedGroqChatModels.length) return cachedGroqChatModels;
+try {
+const res = await fetch('https://api.groq.com/openai/v1/models', {
+headers: { 'Authorization': `Bearer ${key}`}
+});
+const data = await res.json();
+if (!res.ok) return [];
+const models = (data.data || [])
+.map(m => m.id)
+.filter(id =>!/whisper|tts|guard|vision|embed/i.test(id));
+cachedGroqChatModels = models;
+return cachedGroqChatModels;
+} catch (e) {
+return [];
+}
+}
+
+function orderedGeminiModels(models, isFinal) {
+const score = id => {
+if (!isFinal) {
+if (/flash-lite/.test(id)) return 1;
+if (/2\.5-flash$/.test(id)) return 2;
+if (/flash/.test(id)) return 3;
+return 4;
+}
+if (/2\.5-flash$/.test(id)) return 1;
+if (/flash/.test(id) &&!/lite/.test(id)) return 2;
+if (/pro/.test(id)) return 3;
+if (/flash-lite/.test(id)) return 4;
+return 5;
+};
+return [...models].sort((a, b) => score(a) - score(b));
+}
+
+function orderedGroqModels(models, isFinal) {
+const score = id => {
+const lower = id.toLowerCase();
+if (!isFinal) {
+if (/8b|instant|mini|small/.test(lower)) return 1;
+if (/70b|32b|120b/.test(lower)) return 3;
+return 2;
+}
+if (/70b|32b|120b/.test(lower)) return 1;
+if (/8b|instant|mini|small/.test(lower)) return 3;
+return 2;
+};
+return [...models].sort((a, b) => score(a) - score(b));
+}
+
+async function startRecording() {
+try {
+statusText.textContent = '正在連線並載入模型池...';
+const [gModels, qModels] = await Promise.all([
+getAllGeminiModels(getGeminiKeys()[0]),
+getAllGroqChatModels(getGroqKeys()[0])
+]);
+
+mediaStream = await navigator.mediaDevices.getUserMedia({
+audio: { echoCancellation: false, noiseSuppression: true, autoGainControl: true}
+});
+audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+const source = audioCtx.createMediaStreamSource(mediaStream);
+analyser = audioCtx.createAnalyser();
+analyser.fftSize = 1024;
+source.connect(analyser);
+
+headerChunk = null;
+preRollBuffer = [];
+activeSpeechChunks = [];
+isSpeaking = false;
+currentCard = null;
+isRunning = true;
+
+toggleBtn.textContent = '停止翻譯';
+toggleBtn.classList.add('recording');
+statusText.textContent = `聆聽中（雙軌，${gModels.length + qModels.length} 個模型待命）`;
+
+if ('wakeLock' in navigator) {
+try { wakeLock = await navigator.wakeLock.request('screen');} catch (e) {}
+}
+
+startContinuousRecorder();
+monitorVoiceBand();
+} catch (err) {
+statusText.textContent = '啟動失敗';
+alert('啟動失敗：\n' + err.message);
+}
+}
+
+function stopRecording() {
+isRunning = false;
+if (mediaRecorder && mediaRecorder.state!== 'inactive') mediaRecorder.stop();
+if (mediaStream) mediaStream.getTracks().forEach(t => t.stop());
+if (audioCtx) audioCtx.close();
+if (wakeLock) { wakeLock.release(); wakeLock = null;}
+toggleBtn.textContent = '開始同步翻譯';
+toggleBtn.classList.remove('recording');
+statusText.textContent = '已停止';
+volMeter.textContent = '人聲能量: 0';
+}
+
+function startContinuousRecorder() {
+mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+? 'audio/webm;codecs=opus'
+: (MediaRecorder.isTypeSupported('audio/webm')? 'audio/webm': 'audio/mp4');
+
+mediaRecorder = new MediaRecorder(mediaStream, { mimeType});
+mediaRecorder.ondataavailable = e => {
+if (!e.data || e.data.size === 0) return;
+if (!headerChunk) {
+headerChunk = e.data;
+return;
+}
+if (isSpeaking) {
+activeSpeechChunks.push(e.data);
+} else {
+preRollBuffer.push(e.data);
+if (preRollBuffer.length > 3) preRollBuffer.shift();
+}
+};
+mediaRecorder.start(SLICE_MS);
+}
+
+function getVoiceBandEnergy() {
+const bufferLength = analyser.frequencyBinCount;
+const data = new Uint8Array(bufferLength);
+analyser.getByteFrequencyData(data);
+
+const nyquist = audioCtx.sampleRate / 2;
+const startBin = Math.floor((300 / nyquist) * bufferLength);
+const endBin = Math.min(bufferLength - 1, Math.floor((3400 / nyquist) * bufferLength));
+
+let sum = 0, count = 0;
+for (let i = startBin; i <= endBin; i++) {
+sum += data[i];
+count++;
+}
+return count > 0? sum / count: 0;
+}
+
+function createSentenceCard(isDraft) {
+const card = document.createElement('div');
+card.className = isDraft? 'msg draft': 'msg';
+card.dataset.finalized = 'false';
+card.dataset.version = '0';
+card.innerHTML = `<div class="orig"></div><div class="trans">...</div>`;
+logDiv.appendChild(card);
+logDiv.scrollTop = logDiv.scrollHeight;
+return card;
+}
+
+function isStaleDraft(card, version) {
+return card.dataset.finalized === 'true' || Number(card.dataset.version)!== version;
+}
+
+function triggerDraftUpdate(spokeDuration) {
+if (!headerChunk || activeSpeechChunks.length < 4 || isDraftBusy) return false;
+const snapshotBlob = new Blob([headerChunk,...activeSpeechChunks], { type: mimeType});
+if (snapshotBlob.size < 2500) return false;
+
+if (!currentCard) {
+currentCard = createSentenceCard(true);
+currentCard.style.display = 'none';
+}
+const version = Number(currentCard.dataset.version);
+processSentence(snapshotBlob, spokeDuration, false, currentCard, sentenceSeq, version);
+return true;
+}
+
+function finalizeSentence(spokeDuration) {
+if (!headerChunk || activeSpeechChunks.length === 0) return;
+const finalBlob = new Blob([headerChunk,...activeSpeechChunks], { type: mimeType});
+const cardToFinalize = currentCard || createSentenceCard(false);
+if (!currentCard) cardToFinalize.style.display = 'none';
+
+// 版本號 +1，讓任何還在路上的舊草稿失效，避免覆蓋定稿
+cardToFinalize.dataset.version = String(Number(cardToFinalize.dataset.version) + 1);
+const version = Number(cardToFinalize.dataset.version);
+
+activeSpeechChunks = [];
+preRollBuffer = [];
+isSpeaking = false;
+currentCard = null;
+const seq = sentenceSeq++;
+
+if (finalBlob.size > 2000 && spokeDuration > 450) {
+processSentence(finalBlob, spokeDuration, true, cardToFinalize, seq, version);
+} else if (cardToFinalize.dataset.finalized!== 'true') {
+cardToFinalize.remove();
+}
+}
+
+function monitorVoiceBand() {
+if (!isRunning) return;
+const voiceEnergy = getVoiceBandEnergy();
+volMeter.textContent = `人聲能量: ${Math.round(voiceEnergy)}`;
+
+const threshold = Number(noiseGateSelect.value);
+const now = Date.now();
+
+if (voiceEnergy > threshold) {
+if (!isSpeaking) {
+isSpeaking = true;
+speechStart = now;
+lastDraftTime = now;
+activeSpeechChunks = [...preRollBuffer];
+preRollBuffer = [];
+statusText.textContent = '收音中...';
+}
+silenceStart = now;
+}
+
+if (isSpeaking) {
+const silentFor = now - silenceStart;
+const spokeFor = now - speechStart;
+
+if (silentFor > PAUSE_END_MS || spokeFor > MAX_SENTENCE_MS) {
+statusText.textContent = '精準軌定稿中...';
+finalizeSentence(spokeFor);
+} else if (
+spokeFor >= DRAFT_MIN_SPEECH_MS &&
+now - lastDraftTime >= DRAFT_INTERVAL &&
+!isDraftBusy
+) {
+if (triggerDraftUpdate(spokeFor)) {
+lastDraftTime = now;
+statusText.textContent = '快軌草稿更新中...';
+}
+}
+}
+
+requestAnimationFrame(monitorVoiceBand);
+}
+
+function isWhisperHallucination(text, durationMs) {
+const clean = text.replace(/[.。,，!！?？\s]/g, '');
+if (clean.length < 2) return true;
+const exactJunk = [
+'감사합니다', '고맙습니다', '안녕하세요', '안녕히계세요', '수고하셨습니다',
+'시청해주셔서감사합니다', '구독과좋아요', 'MBC뉴스', 'Thankyou', 'Thanksforwatching', '字幕由'
+];
+if (durationMs < 2400 && exactJunk.some(j => clean === j || clean.includes('시청해주셔서') || clean.includes('MBC뉴스'))) {
+return true;
+}
+return false;
+}
+
+// 快軌只用 turbo；精準軌用 large-v3，失敗才退 turbo。429 / 失敗進冷卻。
+async function transcribeWithGroqPool(blob, isFinal) {
+const filename = mimeType.includes('mp4')? 'audio.mp4': 'audio.webm';
+const keys = getGroqKeys();
+const startIdx = groqKeyIdx++;
+const sttModels = isFinal
+? ['whisper-large-v3', 'whisper-large-v3-turbo']
+: ['whisper-large-v3-turbo'];
+
+let lastErr = '';
+for (let kOffset = 0; kOffset < keys.length; kOffset++) {
+const keyIndex = (startIdx + kOffset) % keys.length;
+const key = keys[keyIndex];
+for (const model of sttModels) {
+const id = cooldownId('groq-stt', keyIndex, model);
+if (isCooledDown(id)) continue;
+
+const formData = new FormData();
+formData.append('file', blob, filename);
+formData.append('model', model);
+formData.append('response_format', 'json');
+formData.append('temperature', '0');
+if (srcLangSelect.value) formData.append('language', srcLangSelect.value);
+
+const controller = new AbortController();
+const timer = setTimeout(() => controller.abort(), isFinal? 10000: 6000);
+try {
+const res = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+method: 'POST',
+headers: { 'Authorization': `Bearer ${key}`},
+body: formData,
+signal: controller.signal
+});
+const data = await res.json();
+clearTimeout(timer);
+if (res.ok) return (data.text || '').trim();
+lastErr = data.error?.message || `HTTP ${res.status}`;
+markCooldown(id, res.status);
+} catch (e) {
+clearTimeout(timer);
+lastErr = e.message;
+markCooldown(id, 0);
+}
+}
+}
+throw new Error(`聽寫額度暫滿: ${lastErr || '模型冷卻中'}`);
+}
+
+async function tryGeminiStream(geminiKey, keyIndex, model, promptText, isFinal, card, version, transEl) {
+const id = cooldownId('gemini', keyIndex, model);
+if (isCooledDown(id)) return { failed: true, status: 429, cooled: true};
+
+const controller = new AbortController();
+const timer = setTimeout(() => controller.abort(), isFinal? 8000: 4000);
+try {
+const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse&key=${encodeURIComponent(geminiKey)}`;
+const bodyPayload = {
+contents: [{ parts: [{ text: promptText}]}],
+generationConfig: {
+temperature: 0.15,
+maxOutputTokens: isFinal? FINAL_MAX_OUTPUT_TOKENS: DRAFT_MAX_OUTPUT_TOKENS
+}
+};
+if (/2\.5|3\./.test(model)) {
+bodyPayload.generationConfig.thinkingConfig = { thinkingBudget: 0};
+}
+
+const res = await fetch(url, {
+method: 'POST',
+headers: { 'Content-Type': 'application/json'},
+body: JSON.stringify(bodyPayload),
+signal: controller.signal
+});
+
+if (!res.ok) {
+clearTimeout(timer);
+markCooldown(id, res.status);
+return { failed: true, status: res.status};
+}
+
+const reader = res.body.getReader();
+const decoder = new TextDecoder('utf-8');
+let fullText = '';
+let buffer = '';
+
+while (true) {
+const { done, value} = await reader.read();
+if (done) break;
+if (!isFinal && isStaleDraft(card, version)) {
+reader.cancel();
+clearTimeout(timer);
+return { aborted: true, model};
+}
+buffer += decoder.decode(value, { stream: true});
+const lines = buffer.split('\n');
+buffer = lines.pop();
+
+for (const line of lines) {
+if (!line.startsWith('data: ')) continue;
+const jsonStr = line.slice(6).trim();
+if (!jsonStr || jsonStr === '[DONE]') continue;
+try {
+const parsed = JSON.parse(jsonStr);
+const chunk = parsed.candidates?.[0]?.content?.parts?.[0]?.text || '';
+if (chunk) {
+fullText += chunk;
+if (isFinal ||!isStaleDraft(card, version)) {
+transEl.textContent = fullText;
+logDiv.scrollTop = logDiv.scrollHeight;
+}
+}
+} catch (e) {}
+}
+}
+clearTimeout(timer);
+return fullText.trim()
+? { text: fullText.trim(), model}
+: { failed: true, status: 0};
+} catch (e) {
+clearTimeout(timer);
+markCooldown(id, 0);
+return { failed: true, status: 0, error: e.message};
+}
+}
+
+async function tryGroqStream(groqKey, keyIndex, model, systemPrompt, userPrompt, isFinal, card, version, transEl) {
+const id = cooldownId('groq-chat', keyIndex, model);
+if (isCooledDown(id)) return { failed: true, status: 429, cooled: true};
+
+const controller = new AbortController();
+const timer = setTimeout(() => controller.abort(), isFinal? 8000: 4000);
+try {
+const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+method: 'POST',
+headers: { 'Authorization': `Bearer ${groqKey}`, 'Content-Type': 'application/json'},
+body: JSON.stringify({
+model,
+temperature: 0.15,
+stream: true,
+max_tokens: isFinal? FINAL_MAX_OUTPUT_TOKENS: DRAFT_MAX_OUTPUT_TOKENS,
+messages: [
+{ role: 'system', content: systemPrompt},
+{ role: 'user', content: userPrompt}
+]
+}),
+signal: controller.signal
+});
+
+if (!res.ok) {
+clearTimeout(timer);
+markCooldown(id, res.status);
+return { failed: true, status: res.status};
+}
+
+const reader = res.body.getReader();
+const decoder = new TextDecoder('utf-8');
+let fullText = '';
+let buffer = '';
+
+while (true) {
+const { done, value} = await reader.read();
+if (done) break;
+if (!isFinal && isStaleDraft(card, version)) {
+reader.cancel();
+clearTimeout(timer);
+return { aborted: true, model: `Groq:${model}`};
+}
+buffer += decoder.decode(value, { stream: true});
+const lines = buffer.split('\n');
+buffer = lines.pop();
+
+for (const line of lines) {
+if (!line.startsWith('data: ')) continue;
+const jsonStr = line.slice(6).trim();
+if (!jsonStr || jsonStr === '[DONE]') continue;
+try {
+const parsed = JSON.parse(jsonStr);
+const chunk = parsed.choices?.[0]?.delta?.content || '';
+if (chunk) {
+fullText += chunk;
+if (isFinal ||!isStaleDraft(card, version)) {
+transEl.textContent = fullText.replace(/<think>[\s\S]*?<\/think>/g, '');
+logDiv.scrollTop = logDiv.scrollHeight;
+}
+}
+} catch (e) {}
+}
+}
+clearTimeout(timer);
+const finalClean = fullText.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
+return finalClean
+? { text: finalClean, model: `Groq:${model}`}
+: { failed: true, status: 0};
+} catch (e) {
+clearTimeout(timer);
+markCooldown(id, 0);
+return { failed: true, status: 0, error: e.message};
+}
+}
+
+async function translateWithMultiEngine(originalText, isFinal, card, version, transEl, seq) {
+// 草稿不帶歷史；定稿只帶目前句之前最近 2 句，縮短 prompt
+const contextBlock = isFinal && historyPairs.length
+? `\n` +
+historyPairs
+.filter(p => p.seq < seq)
+.sort((a, b) => a.seq - b.seq)
+.slice(-2)
+.map(p => `原文: ${p.orig}\n譯文: ${p.trans}`)
+.join('\n') + `\n\n`
+: '';
+
+const systemPrompt = isFinal
+? '你是一位頂尖即時同步口譯員。輸入來自語音辨識（ASR），口語收音偶爾會有同音錯字。請結合前文語境自動修正同音錯字、補齊省略主詞，翻成自然道地的台灣繁體中文。只輸出翻譯結果本身，不加解釋或括號。'
+: '即時口譯草稿員。這句話尚未講完，請先將目前聽到的部分翻成通順的台灣繁體中文，停在半句直接順著翻即可，不要腦補後文。只輸出翻譯結果。';
+
+const userPrompt = `${contextBlock}\n${originalText}`;
+const fullGeminiPrompt = `${systemPrompt}\n\n${userPrompt}`;
+
+const gemKeys = getGeminiKeys();
+const startGemIdx = geminiKeyIdx++;
+for (let kOffset = 0; kOffset < gemKeys.length; kOffset++) {
+const keyIndex = (startGemIdx + kOffset) % gemKeys.length;
+const gKey = gemKeys[keyIndex];
+const gemModels = orderedGeminiModels(await getAllGeminiModels(gKey), isFinal);
+for (const model of gemModels) {
+const res = await tryGeminiStream(gKey, keyIndex, model, fullGeminiPrompt, isFinal, card, version, transEl);
+if (res.aborted) return null;
+if (res.text) return res;
+}
+}
+
+const grqKeys = getGroqKeys();
+const startGrqIdx = groqKeyIdx++;
+for (let kOffset = 0; kOffset < grqKeys.length; kOffset++) {
+const keyIndex = (startGrqIdx + kOffset) % grqKeys.length;
+const qKey = grqKeys[keyIndex];
+const grqModels = orderedGroqModels(await getAllGroqChatModels(qKey), isFinal);
+for (const model of grqModels) {
+const res = await tryGroqStream(qKey, keyIndex, model, systemPrompt, userPrompt, isFinal, card, version, transEl);
+if (res.aborted) return null;
+if (res.text) return res;
+}
+}
+
+throw new Error('所有平台免費額度暫時皆滿或冷卻中，請稍候幾秒');
+}
+
+async function processSentence(blob, durationMs, isFinal, card, seq, version) {
+if (!isFinal) isDraftBusy = true;
+
+try {
+const originalText = await transcribeWithGroqPool(blob, isFinal);
+if (isWhisperHallucination(originalText, durationMs)) {
+if (isFinal && card.dataset.finalized!== 'true') card.remove();
+return;
+}
+
+if (!isFinal && isStaleDraft(card, version)) return;
+
+card.style.display = 'block';
+const origEl = card.querySelector('.orig');
+const transEl = card.querySelector('.trans');
+
+if (!isFinal) {
+origEl.innerHTML = `${escapeHtml(originalText)}<span class="badge">快軌草稿</span>`;
+await translateWithMultiEngine(originalText, false, card, version, transEl, seq);
+} else {
+card.dataset.finalized = 'true';
+card.classList.remove('draft');
+origEl.textContent = originalText;
+transEl.style.color = '';
+
+await acquireFinalSlot();
+try {
+const result = await translateWithMultiEngine(originalText, true, card, version, transEl, seq);
+if (result) {
+historyPairs.push({ seq, orig: originalText, trans: result.text});
+historyPairs.sort((a, b) => a.seq - b.seq);
+if (historyPairs.length > 6) historyPairs = historyPairs.slice(-6);
+if (isRunning) statusText.textContent = `聆聽中（定稿 ${result.model}）`;
+}
+} catch (transErr) {
+transEl.textContent = `(翻譯失敗: ${transErr.message})`;
+transEl.style.color = '#f87171';
+} finally {
+releaseFinalSlot();
+}
+}
+} catch (err) {
+if (isFinal) {
+card.style.display = 'block';
+card.classList.remove('draft');
+card.querySelector('.trans').textContent = `(錯誤: ${err.message})`;
+card.querySelector('.trans').style.color = '#f87171';
+}
+} finally {
+if (!isFinal) isDraftBusy = false;
+}
+}
+
+function escapeHtml(str) {
+return str.replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[m]));
+}
+</script>
+</body>
+</html>
